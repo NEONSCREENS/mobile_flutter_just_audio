@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math';
 
 import 'package:audio_service/audio_service.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:just_audio_platform_interface/just_audio_platform_interface.dart';
@@ -791,6 +792,26 @@ class _PlayerAudioHandler extends BaseAudioHandler
   }
 
   /// Broadcasts the current state to all clients.
+  /// iOS never sees idle. On idle audio_service ends the media session, and
+  /// after that iOS refuses to start audio while the app is in the
+  /// background: a player released and replaced while the phone was locked
+  /// stayed silent. A released player reads as ready and not playing.
+  AudioProcessingState _mediaSessionState(ProcessingStateMessage state) {
+    final mapped = const {
+          ProcessingStateMessage.idle: AudioProcessingState.idle,
+          ProcessingStateMessage.loading: AudioProcessingState.loading,
+          ProcessingStateMessage.buffering: AudioProcessingState.buffering,
+          ProcessingStateMessage.ready: AudioProcessingState.ready,
+          ProcessingStateMessage.completed: AudioProcessingState.completed,
+        }[state] ??
+        AudioProcessingState.idle;
+    if (mapped == AudioProcessingState.idle &&
+        defaultTargetPlatform == TargetPlatform.iOS) {
+      return AudioProcessingState.ready;
+    }
+    return mapped;
+  }
+
   void _broadcastState() {
     // No stop control: a stop from the media session is not acted on, see
     // [stop], so the notification must not offer one.
@@ -809,16 +830,7 @@ class _PlayerAudioHandler extends BaseAudioHandler
       androidCompactActionIndices: List.generate(controls.length, (i) => i),
       processingState: _justAudioEvent.errorCode != null
           ? AudioProcessingState.error
-          : const {
-                ProcessingStateMessage.idle: AudioProcessingState.idle,
-                ProcessingStateMessage.loading: AudioProcessingState.loading,
-                ProcessingStateMessage.buffering:
-                    AudioProcessingState.buffering,
-                ProcessingStateMessage.ready: AudioProcessingState.ready,
-                ProcessingStateMessage.completed:
-                    AudioProcessingState.completed,
-              }[_justAudioEvent.processingState] ??
-              AudioProcessingState.idle,
+          : _mediaSessionState(_justAudioEvent.processingState),
       playing: _playing &&
           !{ProcessingStateMessage.idle, ProcessingStateMessage.completed}
               .contains(_justAudioEvent.processingState),
