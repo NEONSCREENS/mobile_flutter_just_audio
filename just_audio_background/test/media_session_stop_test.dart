@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:audio_service_platform_interface/audio_service_platform_interface.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:just_audio_background/just_audio_background.dart';
 import 'package:just_audio_platform_interface/just_audio_platform_interface.dart';
@@ -22,8 +23,12 @@ class _FakeAudioService extends AudioServicePlatform {
   @override
   Future<void> setMediaItem(SetMediaItemRequest request) async {}
 
+  int serviceStops = 0;
+
   @override
-  Future<void> stopService(StopServiceRequest request) async {}
+  Future<void> stopService(StopServiceRequest request) async {
+    serviceStops++;
+  }
 
   @override
   void setHandlerCallbacks(AudioHandlerCallbacks callbacks) {
@@ -42,10 +47,11 @@ class _FakeNativePlayer extends AudioPlayerPlatform {
 
 class _FakeJustAudio extends JustAudioPlatform {
   final disposed = <String>[];
+  final players = <String, _FakeNativePlayer>{};
 
   @override
   Future<AudioPlayerPlatform> init(InitRequest request) async =>
-      _FakeNativePlayer(request.id);
+      players[request.id] = _FakeNativePlayer(request.id);
 
   @override
   Future<DisposePlayerResponse> disposePlayer(
@@ -95,6 +101,38 @@ void main() {
     await JustAudioPlatform.instance
         .disposePlayer(DisposePlayerRequest(id: 'player-1'));
   });
+
+  for (final (platform, stops) in [
+    (TargetPlatform.iOS, 0),
+    (TargetPlatform.android, 1),
+  ]) {
+    test(
+        'releasing a ready player on ${platform.name} stops the media session '
+        '$stops time(s)', () async {
+      debugDefaultTargetPlatformOverride = platform;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      final id = 'player-${platform.name}';
+      await JustAudioPlatform.instance.init(InitRequest(id: id));
+      native.players[id]!._events.add(PlaybackEventMessage(
+        processingState: ProcessingStateMessage.ready,
+        updateTime: DateTime(2026, 12, 4),
+        updatePosition: Duration.zero,
+        bufferedPosition: Duration.zero,
+        duration: null,
+        icyMetadata: null,
+        currentIndex: 0,
+        androidAudioSessionId: null,
+      ));
+      await Future<void>.delayed(Duration.zero);
+      final before = audioService.serviceStops;
+
+      await JustAudioPlatform.instance
+          .disposePlayer(DisposePlayerRequest(id: id));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(audioService.serviceStops - before, stops);
+    });
+  }
 
   test('disposing the player still releases the native one', () async {
     await JustAudioPlatform.instance.init(InitRequest(id: 'player-2'));
