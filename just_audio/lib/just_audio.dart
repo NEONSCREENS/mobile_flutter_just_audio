@@ -1403,6 +1403,11 @@ class AudioPlayer {
     _webSinkId = webSinkId;
   }
 
+  /// Closes the proxy's listening socket without telling the proxy, as iOS
+  /// does while it suspends the app.
+  @visibleForTesting
+  Future<void> debugCloseProxyListener() => _proxy._debugCloseListener();
+
   /// Releases all resources associated with this player. You must invoke this
   /// after you are done with the player.
   Future<void> dispose() {
@@ -2461,15 +2466,31 @@ class AndroidExtractorOptions {
 
 /// A local proxy HTTP server for making remote GET requests with headers.
 class _ProxyHttpServer {
-  late HttpServer _server;
+  HttpServer? _server;
+  StreamSubscription<HttpRequest>? _requests;
+  int _port = 0;
   bool _running = false;
+
+  /// iOS closes the listening socket of an app it suspends, and does not tell
+  /// the app. The server keeps its port, every connection to it is refused,
+  /// and AVPlayer fails each item it has not loaded yet with -1004 ("Could
+  /// not connect to the server"). So on iOS the listener is checked, and
+  /// opened again on the same port, which keeps every URL handed out valid.
+  final bool _checksListener = _isIOS() || _isUnitTest();
+
+  /// Runs out of turn when the app resumes: a timer that fell due while the
+  /// app was suspended fires as soon as it runs again.
+  static const _listenerCheckInterval = Duration(seconds: 1);
+  static const _listenerConnectTimeout = Duration(seconds: 2);
+  Timer? _listenerCheckTimer;
+  Future<void>? _listenerCheck;
 
   /// Maps request keys to [_ProxyHandler]s.
   final Map<String, _ProxyHandler> _handlerMap = {};
 
   /// The port this server is bound to on localhost. This is set only after
   /// [start] has completed.
-  int get port => _server.port;
+  int get port => _port;
 
   /// Registers a [UriAudioSource] to be served through this proxy. This may be
   /// called only after [start] has completed.
@@ -2510,34 +2531,123 @@ class _ProxyHttpServer {
   /// but differ in other respects such as the port or headers.
   String _requestKey(Uri uri) => '${uri.path}?${uri.query}';
 
-  /// Starts the server if it is not already running.
+  /// Starts the server if it is not already running, and on iOS checks that
+  /// it still takes connections.
   Future<dynamic> ensureRunning() async {
-    if (_running) return;
-    return await start();
+    if (!_running) return await start();
+    if (_checksListener) await _checkListener();
   }
 
   /// Starts the server.
   Future<dynamic> start() async {
     _running = true;
-    _server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    _server.listen((request) async {
+    try {
+      await _bind(0);
+    } catch (_) {
+      _running = false;
+      rethrow;
+    }
+    if (_checksListener) {
+      _listenerCheckTimer?.cancel();
+      _listenerCheckTimer =
+          Timer.periodic(_listenerCheckInterval, (_) => _checkListener());
+    }
+  }
+
+  Future<void> _bind(int port) async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, port);
+    _server = server;
+    _port = server.port;
+
+    // A server that was replaced must not stop the one that replaced it.
+    void ended() {
+      if (identical(_server, server)) _running = false;
+    }
+
+    _requests = server.listen((request) async {
       if (request.method == 'GET') {
         final uriPath = _requestKey(request.uri);
         final handler = _handlerMap[uriPath]!;
         handler(this, request);
       }
-    }, onDone: () {
-      _running = false;
-    }, onError: (Object e, StackTrace st) {
-      _running = false;
-    });
+    }, onDone: ended, onError: (Object e, StackTrace st) => ended());
   }
+
+  /// Concurrent callers share one check.
+  Future<void> _checkListener() {
+    return _listenerCheck ??=
+        _reopenIfRefused().whenComplete(() => _listenerCheck = null);
+  }
+
+  Future<void> _reopenIfRefused() async {
+    final server = _server;
+    if (!_running || server == null) return;
+    if (!await _refuses(_port)) return;
+
+    final port = _port;
+    _server = null;
+    try {
+      // Typed as dynamic, but a Future<ServerSocket> at run time. The port
+      // is free only once the old socket is closed.
+      await server
+          .close(force: true)
+          .then<void>((_) {})
+          .timeout(_listenerConnectTimeout);
+    } catch (_) {
+      // The bind below says whether the port came free.
+    }
+
+    try {
+      await _bind(port);
+    } on SocketException {
+      // Items handed out before keep the old port and fail to load.
+      try {
+        await _bind(0);
+      } on SocketException {
+        // The next [ensureRunning] starts the server again.
+        _running = false;
+        return;
+      }
+    }
+
+    // ignore: avoid_print
+    print('Proxy listener on port $port was closed, opened it on port $_port');
+
+    // Stopped while the port was opened again.
+    if (!_running) await _server?.close(force: true);
+  }
+
+  /// `ECONNREFUSED` on Darwin (iOS, and macOS test hosts) and on Linux.
+  static const _connectionRefused = {61, 111};
+
+  /// Whether a connection to [port] is refused. Any other failure, such as a
+  /// timeout or a process out of file descriptors, says nothing about the
+  /// listener, and closing it then would cut off the song that is playing.
+  static Future<bool> _refuses(int port) async {
+    try {
+      final socket = await Socket.connect(
+        InternetAddress.loopbackIPv4,
+        port,
+        timeout: _listenerConnectTimeout,
+      );
+      socket.destroy();
+      return false;
+    } on SocketException catch (e) {
+      return _connectionRefused.contains(e.osError?.errorCode);
+    }
+  }
+
+  /// Closes the listening socket and tells no one, as iOS does while it
+  /// suspends the app.
+  Future<void> _debugCloseListener() async => _requests?.cancel();
 
   /// Stops the server
   Future<dynamic> stop() async {
     if (!_running) return;
     _running = false;
-    return await _server.close();
+    _listenerCheckTimer?.cancel();
+    _listenerCheckTimer = null;
+    return await _server?.close();
   }
 }
 
@@ -4555,6 +4665,7 @@ class AndroidEqualizer extends AudioEffect with AndroidAudioEffect {
 
 bool _isAndroid() => !kIsWeb && Platform.isAndroid;
 bool _isDarwin() => !kIsWeb && (Platform.isIOS || Platform.isMacOS);
+bool _isIOS() => !kIsWeb && Platform.isIOS;
 bool _isUnitTest() => !kIsWeb && Platform.environment['FLUTTER_TEST'] == 'true';
 
 /// Backwards compatible extensions on rxdart's ValueStream
