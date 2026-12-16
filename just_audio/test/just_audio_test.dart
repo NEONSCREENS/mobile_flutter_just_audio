@@ -503,6 +503,40 @@ void runTests() {
     await player.dispose();
   });
 
+  // iOS closes the listening socket of a suspended app, and does not tell it.
+  group('proxy listener closed without notice', () {
+    Future<int> statusOf(Uri uri) async {
+      final response = await (await HttpClient().getUrl(uri)).close();
+      await response.drain<void>();
+      return response.statusCode;
+    }
+
+    test('the next load opens it again on the same port', () async {
+      final player = AudioPlayer();
+      await player.setAudioSource(TestStreamAudioSource(tag: 'first'));
+      final proxyUri = Uri.parse(player.icyMetadata!.info!.url!);
+      await player.debugCloseProxyListener();
+
+      await player.setAudioSource(TestStreamAudioSource(tag: 'second'));
+
+      expect(Uri.parse(player.icyMetadata!.info!.url!).port, proxyUri.port);
+      expect(await statusOf(proxyUri), HttpStatus.ok);
+      await player.dispose();
+    });
+
+    test('a check on a timer opens it again with no load', () async {
+      final player = AudioPlayer();
+      await player.setAudioSource(TestStreamAudioSource(tag: 'first'));
+      final proxyUri = Uri.parse(player.icyMetadata!.info!.url!);
+      await player.debugCloseProxyListener();
+
+      await Future<void>.delayed(const Duration(milliseconds: 1500));
+
+      expect(await statusOf(proxyUri), HttpStatus.ok);
+      await player.dispose();
+    });
+  });
+
   test('stream-source', () async {
     final server = MockWebServer();
     await server.start();
